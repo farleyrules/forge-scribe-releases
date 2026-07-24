@@ -1,0 +1,131 @@
+name: Build and Publish Forge Scribe (Windows)
+
+# Runs HERE (public repo) so Actions minutes are free, builds the Windows
+# installer from the PRIVATE forge-scribe source, signs it with the Forge
+# updater key, and publishes installer + latest.json as a release in this repo.
+# Installed Forge Scribe 0.9.5+ clients auto-update from that release.
+#
+# Trigger: manual. Run from the Actions tab, or:
+#   gh workflow run release.yml --repo farleyrules/forge-scribe-releases
+# (Tag pushes in the private source cannot trigger a workflow here, and running
+# CI in the private repo costs paid minutes - which is why this lives here.)
+#
+# Required secrets on THIS repo:
+#   SOURCE_TOKEN                        - fine-grained PAT, Contents: READ on
+#                                         farleyrules/forge-scribe
+#   TAURI_SIGNING_PRIVATE_KEY           - Forge updater private key (content)
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  - its passphrase
+# Publishing uses the automatic GITHUB_TOKEN (no extra token needed).
+#
+# The installer is NOT Authenticode-signed (SmartScreen "Run anyway"); adding an
+# Azure Trusted Signing cert is a separate future step.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or tag of the private forge-scribe source to build"
+        required: false
+        default: main
+
+concurrency:
+  group: forge-scribe-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: farleyrules/forge-scribe
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ inputs.ref }}
+
+      - name: Read version from tauri.conf.json
+        id: ver
+        shell: bash
+        run: |
+          echo "version=$(grep -o '"version": "[^"]*"' src-tauri/tauri.conf.json | head -1 | cut -d'"' -f4)" >> "$GITHUB_OUTPUT"
+
+      - name: Enable Windows long paths
+        shell: pwsh
+        run: |
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force | Out-Null
+          git config --system core.longpaths true
+
+      - name: Create short build root (MAX_PATH mitigation)
+        shell: cmd
+        # transcribe-cpp-sys (whisper + Vulkan) nests ~185 chars past its build
+        # root and MSBuild's FileTracker ignores LongPathsEnabled, so point
+        # LOCALAPPDATA (where the crate makes its short build junction) at a tiny
+        # REAL dir. Must be real, not a junction - FileTracker resolves junctions
+        # back to the long path.
+        run: if not exist C:\la mkdir C:\la
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Vulkan SDK (Windows x64)
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.309.0
+          cache: true
+
+      - name: Install frontend dependencies
+        run: bun install
+
+      - name: Build signed installer + updater artifacts
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          LOCALAPPDATA: C:\la
+        run: npm run tauri build
+
+      - name: Assemble latest.json
+        shell: bash
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          python - "$VER" <<'PY'
+          import json, pathlib, datetime, shutil, sys
+          ver = sys.argv[1]
+          nsis = pathlib.Path("src-tauri/target/release/bundle/nsis")
+          sig = (nsis / f"Forge Scribe_{ver}_x64-setup.exe.sig").read_text().strip()
+          dst = nsis / f"Forge-Scribe_{ver}_x64-setup.exe"   # no-space asset name -> clean URL
+          shutil.copyfile(nsis / f"Forge Scribe_{ver}_x64-setup.exe", dst)
+          url = f"https://github.com/farleyrules/forge-scribe-releases/releases/download/v{ver}/Forge-Scribe_{ver}_x64-setup.exe"
+          (nsis / "latest.json").write_text(json.dumps({
+            "version": ver,
+            "notes": f"Forge Scribe {ver}. Auto-update.",
+            "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "platforms": {"windows-x86_64": {"signature": sig, "url": url}},
+          }, indent=2))
+          print("latest.json assembled for", ver)
+          PY
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          set -e
+          NSIS="src-tauri/target/release/bundle/nsis"
+          EXE="$NSIS/Forge-Scribe_${VER}_x64-setup.exe"
+          MAN="$NSIS/latest.json"
+          if gh release view "v$VER" --repo farleyrules/forge-scribe-releases >/dev/null 2>&1; then
+            gh release upload "v$VER" --repo farleyrules/forge-scribe-releases --clobber "$EXE" "$MAN"
+          else
+            gh release create "v$VER" --repo farleyrules/forge-scribe-releases \
+              --title "Forge Scribe $VER" \
+              --notes "Automated release. Installed clients auto-update on next launch." \
+              "$EXE" "$MAN"
+          fi
+          echo "Published v$VER"
